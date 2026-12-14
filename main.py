@@ -4,7 +4,7 @@
 #   TELEGRAM_TOKEN    — токен бота від @BotFather (обов'язково)
 #   GEMINI_API_KEY    — ключ Gemini з Google AI Studio (обов'язково)
 #   GEMINI_MODEL      — модель, за замовчуванням gemini-2.5-flash
-#   GEMINI_THINKING   — глибина «думання»: none (найшвидше), low, medium. За замовчуванням none
+#   GEMINI_THINKING   — глибина «думання»: low (за замовчуванням, як у Мії), medium; none — лише для Gemini 2.5
 #   ALLOWED_USERS     — необов'язково: Telegram ID через кому, кому можна користуватись ботом
 #   DATA_DIR          — папка для бази, за замовчуванням /data (Railway volume)
 
@@ -16,7 +16,7 @@ import asyncio
 import sqlite3
 import logging
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -30,7 +30,7 @@ log = logging.getLogger("filter-bot")
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-THINKING = os.environ.get("GEMINI_THINKING", "none").strip().lower()
+THINKING = os.environ.get("GEMINI_THINKING", "low").strip().lower()
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
@@ -92,15 +92,24 @@ def img_part(data: bytes):
 
 async def ask(messages, max_tokens=8000, thinking=None):
     # Нові моделі Gemini спершу «думають», і це думання теж рахується в max_tokens.
-    # Тому ліміт великий. Глибина думання — змінна GEMINI_THINKING (none = без думання, найшвидше).
-    try:
-        r = await ai.chat.completions.create(model=MODEL, messages=messages, max_tokens=max_tokens,
-                                             temperature=0.3, reasoning_effort=thinking or THINKING)
-    except Exception as e:
-        if "reasoning" not in str(e).lower():
-            raise
-        r = await ai.chat.completions.create(model=MODEL, messages=messages,
-                                             max_tokens=max_tokens, temperature=0.3)
+    # Тому ліміт великий. Глибина думання — змінна GEMINI_THINKING (low — як у Мії).
+    # Різні моделі підтримують різні значення (напр. Gemini 3 не приймає "none"),
+    # тому якщо модель відхиляє запит — пробуємо "low", а потім зовсім без параметра.
+    effort = thinking or THINKING
+    tries = [effort] + [e for e in ("low", None) if e != effort]
+    last_err = None
+    for e in tries:
+        kwargs = dict(model=MODEL, messages=messages, max_tokens=max_tokens, temperature=0.3)
+        if e:
+            kwargs["reasoning_effort"] = e
+        try:
+            r = await ai.chat.completions.create(**kwargs)
+            break
+        except BadRequestError as err:
+            log.warning("Gemini відхилив reasoning_effort=%s: %s", e, err)
+            last_err = err
+    else:
+        raise last_err
     text = (r.choices[0].message.content or "").strip()
     if not text:
         log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
@@ -134,7 +143,7 @@ async def detect_meta(photos: list):
                 "НАЗВА ПАРИ | ТФ1, ТФ2, ...\n"
                 "де ТФ — таймфрейм кожного скріну по черзі, як він підписаний на графіку "
                 "(H1, M15, M5, M3, M1 тощо). Без пояснень. Якщо чогось не видно — пиши НЕВІДОМО."},
-            *[img_part(p) for p in photos]]}], max_tokens=2000, thinking="none")
+            *[img_part(p) for p in photos]]}], max_tokens=2000)
     except Exception:
         log.exception("detect_meta failed")
         return "", []
