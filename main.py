@@ -1,0 +1,259 @@
+# main.py — бот-фільтр валютних пар (Telegram + Gemini через OpenAI-сумісний API)
+#
+# Змінні середовища (Railway → Variables):
+#   TELEGRAM_TOKEN    — токен бота від @BotFather (обов'язково)
+#   GEMINI_API_KEY    — ключ Gemini з Google AI Studio (обов'язково)
+#   GEMINI_MODEL      — модель, за замовчуванням gemini-2.5-flash
+#   ALLOWED_USERS     — необов'язково: Telegram ID через кому, кому можна користуватись ботом
+#   DATA_DIR          — папка для бази, за замовчуванням /data (Railway volume)
+
+import os
+import re
+import time
+import base64
+import asyncio
+import sqlite3
+import logging
+
+from openai import AsyncOpenAI
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("filter-bot")
+
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+
+RED_COOLDOWN_SEC = 15 * 60   # скільки чекати після червоної
+ALBUM_WAIT_SEC = 2.5         # скільки чекати решту фото альбому
+MIN_SHOTS, MAX_SHOTS = 3, 6
+HISTORY_TURNS = 12           # скільки останніх реплік розмови пам'ятати
+
+ai = AsyncOpenAI(api_key=GEMINI_API_KEY,
+                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+
+# ---------- база ----------
+try:
+    os.makedirs(DATA_DIR, exist_ok=True)
+except OSError:
+    DATA_DIR = "."  # якщо /data недоступна (наприклад, локальний запуск)
+DB_PATH = os.path.join(DATA_DIR, "filter.db")
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute("""CREATE TABLE IF NOT EXISTS verdicts(
+    id INTEGER PRIMARY KEY, user_id INTEGER, pair TEXT, pair_key TEXT,
+    verdict TEXT, ts REAL)""")
+db.commit()
+
+def save_verdict(user_id, pair, verdict):
+    db.execute("INSERT INTO verdicts(user_id,pair,pair_key,verdict,ts) VALUES(?,?,?,?,?)",
+               (user_id, pair, pair_key(pair), verdict, time.time()))
+    db.commit()
+
+def red_left(user_id, pair):
+    """Скільки секунд лишилось до кінця паузи для червоної пари (0 — паузи немає)."""
+    row = db.execute("""SELECT verdict, ts FROM verdicts WHERE user_id=? AND pair_key=?
+                        ORDER BY ts DESC LIMIT 1""", (user_id, pair_key(pair))).fetchone()
+    if not row or row[0] != "ЧЕРВОНА":
+        return 0
+    return max(0, int(row[1] + RED_COOLDOWN_SEC - time.time()))
+
+def pair_key(pair):
+    return re.sub(r"[^A-ZА-Я0-9]", "", pair.upper())
+
+# ---------- стан розмови ----------
+# chat_id -> {"pair": str, "verdict": str, "messages": [...]}
+sessions = {}
+# chat_id -> {"photos": [bytes], "task": asyncio.Task}
+pending = {}
+
+RANK = {"ЗЕЛЕНА": 0, "ЖОВТА": 1, "ЧЕРВОНА": 2}
+VERDICT_RE = re.compile(r"ВЕРДИКТ:\s*(ЗЕЛЕНА|ЖОВТА|ЧЕРВОНА)\s*\|\s*ПАРА:\s*(.+)", re.I)
+
+def parse_verdict(text):
+    m = VERDICT_RE.search(text)
+    if not m:
+        return None, None, text
+    clean = VERDICT_RE.sub("", text, count=1).strip()
+    return m.group(1).upper(), m.group(2).strip(), clean
+
+def img_part(data: bytes):
+    b64 = base64.b64encode(data).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+
+async def ask(messages, max_tokens=1500):
+    r = await ai.chat.completions.create(model=MODEL, messages=messages,
+                                         max_tokens=max_tokens, temperature=0.3)
+    return (r.choices[0].message.content or "").strip()
+
+async def send_long(update: Update, text: str):
+    for i in range(0, len(text), 4000):
+        await update.effective_chat.send_message(text[i:i + 4000])
+
+def allowed(update: Update):
+    return not ALLOWED or update.effective_user.id in ALLOWED
+
+# ---------- команди ----------
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text(
+        "Привіт! Я фільтр пар 🔍\n\n"
+        "Надішли альбомом 3–6 скрінів ОДНІЄЇ пари: H1, M15, M5, M3, M1.\n"
+        "Я скажу, чи є там структура:\n"
+        "🟢 можна передавати Мії чи Норі\n"
+        "🟡 адекватно, але неясно — спостерігаємо\n"
+        "🔴 шум — пропускаємо (повторно через 15 хв)\n\n"
+        "Після вердикту можна зі мною обговорити пару. Точок входу я не даю.\n"
+        "/stats — статистика за сьогодні, /new — почати з чистого аркуша.")
+
+async def new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    sessions.pop(update.effective_chat.id, None)
+    await update.message.reply_text("Чистий аркуш. Надсилай скріни наступної пари.")
+
+async def stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    lt = time.localtime()
+    day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    rows = db.execute("""SELECT verdict, COUNT(*) FROM verdicts WHERE user_id=? AND ts>=?
+                         GROUP BY verdict""", (update.effective_user.id, day_start)).fetchall()
+    c = dict(rows)
+    await update.message.reply_text(
+        f"Сьогодні перевірено пар: {sum(c.values())}\n"
+        f"🟢 {c.get('ЗЕЛЕНА', 0)}   🟡 {c.get('ЖОВТА', 0)}   🔴 {c.get('ЧЕРВОНА', 0)}")
+
+# ---------- скріни ----------
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    msg = update.message
+    f = await (msg.photo[-1].get_file() if msg.photo else msg.document.get_file())
+    data = bytes(await f.download_as_bytearray())
+
+    chat_id = update.effective_chat.id
+    p = pending.setdefault(chat_id, {"photos": [], "task": None})
+    p["photos"].append(data)
+    if p["task"]:
+        p["task"].cancel()
+    p["task"] = asyncio.create_task(flush_album(update, chat_id))
+
+async def flush_album(update: Update, chat_id: int):
+    try:
+        await asyncio.sleep(ALBUM_WAIT_SEC)
+    except asyncio.CancelledError:
+        return
+    photos = pending.pop(chat_id, {}).get("photos", [])
+    if not photos:
+        return
+    try:
+        await analyze(update, chat_id, photos)
+    except Exception as e:
+        log.exception("analyze failed")
+        await update.effective_chat.send_message(f"Не вдалося зробити аналіз ({type(e).__name__}). Спробуй ще раз.")
+
+async def analyze(update: Update, chat_id: int, photos: list):
+    user_id = update.effective_user.id
+    if len(photos) < MIN_SHOTS:
+        await update.effective_chat.send_message(
+            f"Отримала {len(photos)} скрін(и). Потрібно хоча б {MIN_SHOTS}: H1, M15 і хоча б один молодший.")
+        return
+    if len(photos) > MAX_SHOTS:
+        await update.effective_chat.send_message(
+            f"Скрінів {len(photos)} — забагато. Надішли до {MAX_SHOTS}: H1, M15, M5, M3, M1.")
+        return
+
+    await update.effective_chat.send_action(ChatAction.TYPING)
+
+    # 1. Швидко дізнаємось назву пари, щоб перевірити паузу після червоної
+    pair = await ask([{"role": "user", "content": [
+        {"type": "text", "text": "Яка валютна пара на цьому скріні? Відповідай лише назвою як на скріні, "
+                                 "без пояснень. Якщо не видно — напиши НЕВІДОМО."},
+        img_part(photos[0])]}], max_tokens=30)
+    pair = pair.strip().strip(".")
+    if pair and "НЕВІДОМО" not in pair.upper():
+        left = red_left(user_id, pair)
+        if left:
+            await update.effective_chat.send_message(
+                RED_COOLDOWN_TEXT.format(pair=pair, minutes=max(1, round(left / 60))))
+            return
+
+    # 2. Повний аналіз
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    user_msg = {"role": "user", "content": [
+        {"type": "text", "text": f"Ось {len(photos)} скрінів однієї пари. Зроби аналіз за чеклістом."},
+        *[img_part(p) for p in photos]]}
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_msg]
+    reply = await ask(messages)
+
+    verdict, vpair, clean = parse_verdict(reply)
+    if verdict:
+        vpair = vpair or pair
+        left = red_left(user_id, vpair)
+        if left:  # назва з аналізу збіглась із червоною парою, яку перша перевірка не впізнала
+            await update.effective_chat.send_message(
+                RED_COOLDOWN_TEXT.format(pair=vpair, minutes=max(1, round(left / 60))))
+            return
+        save_verdict(user_id, vpair, verdict)
+        sessions[chat_id] = {"pair": vpair, "verdict": verdict,
+                             "messages": messages + [{"role": "assistant", "content": reply}]}
+    else:
+        # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
+        sessions.pop(chat_id, None)
+    await send_long(update, clean or reply)
+
+# ---------- розмова ----------
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    chat_id = update.effective_chat.id
+    s = sessions.get(chat_id)
+    if not s:
+        await update.message.reply_text("Спершу надішли альбом скрінів пари (H1, M15, M5, M3, M1).")
+        return
+
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    note = (f"[Поточний вердикт по {s['pair']}: {s['verdict']}. У розмові його можна лише погіршити. "
+            f"Якщо погіршуєш — почни відповідь рядком 'ВЕРДИКТ: <колір> | ПАРА: {s['pair']}'. "
+            f"Інакше цей рядок не пиши.]\n\n")
+    s["messages"].append({"role": "user", "content": note + update.message.text})
+
+    # тримаємо системний промпт і скріни (перші 2 повідомлення) + останні репліки
+    head, tail = s["messages"][:2], s["messages"][2:]
+    s["messages"] = head + tail[-HISTORY_TURNS:]
+
+    try:
+        reply = await ask(s["messages"])
+    except Exception as e:
+        log.exception("chat failed")
+        s["messages"].pop()
+        await update.message.reply_text(f"Не вдалося відповісти ({type(e).__name__}). Спробуй ще раз.")
+        return
+
+    verdict, _, clean = parse_verdict(reply)
+    if verdict and RANK[verdict] > RANK[s["verdict"]]:
+        s["verdict"] = verdict
+        save_verdict(update.effective_user.id, s["pair"], verdict)
+        icon = {"ЖОВТА": "🟡", "ЧЕРВОНА": "🔴"}[verdict]
+        clean = f"{icon} Вердикт по {s['pair']} змінено: {verdict}\n\n" + clean
+    s["messages"].append({"role": "assistant", "content": reply})
+    await send_long(update, clean or reply)
+
+def main():
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("new", new))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    log.info("Filter bot started, model=%s, db=%s", MODEL, DB_PATH)
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
