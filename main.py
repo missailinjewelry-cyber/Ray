@@ -103,11 +103,31 @@ async def ask(messages, max_tokens=8000):
         log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
     return text
 
-async def send_long(update: Update, text: str):
+async def send_long(update: Update, text: str, status=None):
+    """Надсилає відповідь. Якщо є статус-повідомлення («Дивлюсь…») — замінює його першим шматком."""
     if not text:
         text = "Модель повернула порожню відповідь. Спробуй надіслати скріни ще раз."
-    for i in range(0, len(text), 4000):
-        await update.effective_chat.send_message(text[i:i + 4000])
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
+    if status is not None:
+        try:
+            await status.edit_text(chunks[0])
+            chunks = chunks[1:]
+        except Exception:
+            pass
+    for c in chunks:
+        await update.effective_chat.send_message(c)
+
+async def detect_pair(photo: bytes) -> str:
+    try:
+        pair = await ask([{"role": "user", "content": [
+            {"type": "text", "text": "Яка валютна пара на цьому скріні? Відповідай лише назвою як на скріні, "
+                                     "без пояснень. Якщо не видно — напиши НЕВІДОМО."},
+            img_part(photo)]}], max_tokens=2000)
+    except Exception:
+        log.exception("detect_pair failed")
+        return ""
+    pair = pair.strip().strip(".")
+    return "" if (not pair or "НЕВІДОМО" in pair.upper()) else pair
 
 def allowed(update: Update):
     return not ALLOWED or update.effective_user.id in ALLOWED
@@ -120,8 +140,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Привіт! Я фільтр пар 🔍\n\n"
         "Надішли альбомом 3–6 скрінів ОДНІЄЇ пари: H1, M15, M5, M3, M1.\n"
         "Я скажу, чи є там структура:\n"
-        "🟢 можна передавати Мії чи Норі\n"
-        "🟡 адекватно, але неясно — спостерігаємо\n"
+        "🟢 графік зрозумілий — до Мії\n"
+        "🟡 адекватно, але фаза неясна — до Нори, хай слідкує\n"
         "🔴 шум — пропускаємо (повторно через 15 хв)\n\n"
         "Після вердикту можна зі мною обговорити пару. Точок входу я не даю.\n"
         "/stats — статистика за сьогодні, /new — почати з чистого аркуша.")
@@ -184,36 +204,41 @@ async def analyze(update: Update, chat_id: int, photos: list):
             f"Скрінів {len(photos)} — забагато. Надішли до {MAX_SHOTS}: H1, M15, M5, M3, M1.")
         return
 
-    await update.effective_chat.send_action(ChatAction.TYPING)
+    status = await update.effective_chat.send_message("🔍 Дивлюсь пару…")
 
-    # 1. Швидко дізнаємось назву пари, щоб перевірити паузу після червоної
-    pair = await ask([{"role": "user", "content": [
-        {"type": "text", "text": "Яка валютна пара на цьому скріні? Відповідай лише назвою як на скріні, "
-                                 "без пояснень. Якщо не видно — напиши НЕВІДОМО."},
-        img_part(photos[0])]}], max_tokens=2000)
-    pair = pair.strip().strip(".")
-    if pair and "НЕВІДОМО" not in pair.upper():
-        left = red_left(user_id, pair)
-        if left:
-            await update.effective_chat.send_message(
-                RED_COOLDOWN_TEXT.format(pair=pair, minutes=max(1, round(left / 60))))
-            return
-
-    # 2. Повний аналіз
-    await update.effective_chat.send_action(ChatAction.TYPING)
+    # Назву пари (для перевірки паузи) і повний аналіз запускаємо ОДНОЧАСНО
     user_msg = {"role": "user", "content": [
         {"type": "text", "text": f"Ось {len(photos)} скрінів однієї пари. Зроби аналіз за чеклістом."},
         *[img_part(p) for p in photos]]}
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_msg]
-    reply = await ask(messages)
+    pair_task = asyncio.create_task(detect_pair(photos[0]))
+    analysis_task = asyncio.create_task(ask(messages))
+    try:
+        pair = await pair_task
+        if pair:
+            left = red_left(user_id, pair)
+            if left:  # пара ще на паузі — аналіз не потрібен
+                analysis_task.cancel()
+                await send_long(update, RED_COOLDOWN_TEXT.format(
+                    pair=pair, minutes=max(1, round(left / 60))), status)
+                return
+            try:
+                await status.edit_text(f"🔍 Дивлюсь {pair}…")
+            except Exception:
+                pass
+        reply = await analysis_task
+    finally:
+        for t in (pair_task, analysis_task):
+            if not t.done():
+                t.cancel()
 
     verdict, vpair, clean = parse_verdict(reply)
     if verdict:
         vpair = vpair or pair
         left = red_left(user_id, vpair)
         if left:  # назва з аналізу збіглась із червоною парою, яку перша перевірка не впізнала
-            await update.effective_chat.send_message(
-                RED_COOLDOWN_TEXT.format(pair=vpair, minutes=max(1, round(left / 60))))
+            await send_long(update, RED_COOLDOWN_TEXT.format(
+                pair=vpair, minutes=max(1, round(left / 60))), status)
             return
         save_verdict(user_id, vpair, verdict)
         sessions[chat_id] = {"pair": vpair, "verdict": verdict,
@@ -221,7 +246,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
         sessions.pop(chat_id, None)
-    await send_long(update, clean or reply)
+    await send_long(update, clean or reply, status)
 
 # ---------- розмова ----------
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
