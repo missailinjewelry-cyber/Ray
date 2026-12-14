@@ -87,12 +87,25 @@ def img_part(data: bytes):
     b64 = base64.b64encode(data).decode()
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
-async def ask(messages, max_tokens=1500):
-    r = await ai.chat.completions.create(model=MODEL, messages=messages,
-                                         max_tokens=max_tokens, temperature=0.3)
-    return (r.choices[0].message.content or "").strip()
+async def ask(messages, max_tokens=8000):
+    # Нові моделі Gemini спершу «думають», і це думання теж рахується в max_tokens.
+    # Тому ліміт великий, а глибину думання ставимо низьку, щоб відповідь не була порожньою.
+    try:
+        r = await ai.chat.completions.create(model=MODEL, messages=messages, max_tokens=max_tokens,
+                                             temperature=0.3, reasoning_effort="low")
+    except Exception as e:
+        if "reasoning" not in str(e).lower():
+            raise
+        r = await ai.chat.completions.create(model=MODEL, messages=messages,
+                                             max_tokens=max_tokens, temperature=0.3)
+    text = (r.choices[0].message.content or "").strip()
+    if not text:
+        log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
+    return text
 
 async def send_long(update: Update, text: str):
+    if not text:
+        text = "Модель повернула порожню відповідь. Спробуй надіслати скріни ще раз."
     for i in range(0, len(text), 4000):
         await update.effective_chat.send_message(text[i:i + 4000])
 
@@ -153,7 +166,9 @@ async def flush_album(update: Update, chat_id: int):
     if not photos:
         return
     try:
-        await analyze(update, chat_id, photos)
+        await asyncio.wait_for(analyze(update, chat_id, photos), timeout=180)
+    except asyncio.TimeoutError:
+        await update.effective_chat.send_message("Gemini думає надто довго (понад 3 хв). Спробуй ще раз.")
     except Exception as e:
         log.exception("analyze failed")
         await update.effective_chat.send_message(f"Не вдалося зробити аналіз ({type(e).__name__}). Спробуй ще раз.")
@@ -175,7 +190,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
     pair = await ask([{"role": "user", "content": [
         {"type": "text", "text": "Яка валютна пара на цьому скріні? Відповідай лише назвою як на скріні, "
                                  "без пояснень. Якщо не видно — напиши НЕВІДОМО."},
-        img_part(photos[0])]}], max_tokens=30)
+        img_part(photos[0])]}], max_tokens=2000)
     pair = pair.strip().strip(".")
     if pair and "НЕВІДОМО" not in pair.upper():
         left = red_left(user_id, pair)
