@@ -4,6 +4,7 @@
 #   TELEGRAM_TOKEN    — токен бота від @BotFather (обов'язково)
 #   GEMINI_API_KEY    — ключ Gemini з Google AI Studio (обов'язково)
 #   GEMINI_MODEL      — модель, за замовчуванням gemini-2.5-flash
+#   GEMINI_THINKING   — глибина «думання»: none (найшвидше), low, medium. За замовчуванням none
 #   ALLOWED_USERS     — необов'язково: Telegram ID через кому, кому можна користуватись ботом
 #   DATA_DIR          — папка для бази, за замовчуванням /data (Railway volume)
 
@@ -28,6 +29,7 @@ log = logging.getLogger("filter-bot")
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+THINKING = os.environ.get("GEMINI_THINKING", "none").strip().lower()
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
@@ -87,12 +89,12 @@ def img_part(data: bytes):
     b64 = base64.b64encode(data).decode()
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
-async def ask(messages, max_tokens=8000):
+async def ask(messages, max_tokens=8000, thinking=None):
     # Нові моделі Gemini спершу «думають», і це думання теж рахується в max_tokens.
-    # Тому ліміт великий, а глибину думання ставимо низьку, щоб відповідь не була порожньою.
+    # Тому ліміт великий. Глибина думання — змінна GEMINI_THINKING (none = без думання, найшвидше).
     try:
         r = await ai.chat.completions.create(model=MODEL, messages=messages, max_tokens=max_tokens,
-                                             temperature=0.3, reasoning_effort="low")
+                                             temperature=0.3, reasoning_effort=thinking or THINKING)
     except Exception as e:
         if "reasoning" not in str(e).lower():
             raise
@@ -117,17 +119,31 @@ async def send_long(update: Update, text: str, status=None):
     for c in chunks:
         await update.effective_chat.send_message(c)
 
-async def detect_pair(photo: bytes) -> str:
+async def detect_meta(photos: list):
+    """Швидко визначає назву пари і таймфрейм кожного скріну. Повертає (pair, [таймфрейми]) або ("", [])."""
     try:
-        pair = await ask([{"role": "user", "content": [
-            {"type": "text", "text": "Яка валютна пара на цьому скріні? Відповідай лише назвою як на скріні, "
-                                     "без пояснень. Якщо не видно — напиши НЕВІДОМО."},
-            img_part(photo)]}], max_tokens=2000)
+        text = await ask([{"role": "user", "content": [
+            {"type": "text", "text":
+                f"Тут {len(photos)} скрінів графіка. Відповідай ОДНИМ рядком у форматі:\n"
+                "НАЗВА ПАРИ | ТФ1, ТФ2, ...\n"
+                "де ТФ — таймфрейм кожного скріну по черзі, як він підписаний на графіку "
+                "(H1, M15, M5, M3, M1 тощо). Без пояснень. Якщо чогось не видно — пиши НЕВІДОМО."},
+            *[img_part(p) for p in photos]]}], max_tokens=2000, thinking="none")
     except Exception:
-        log.exception("detect_pair failed")
-        return ""
+        log.exception("detect_meta failed")
+        return "", []
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    if "|" not in line:
+        return "", []
+    pair, tfs = line.split("|", 1)
     pair = pair.strip().strip(".")
-    return "" if (not pair or "НЕВІДОМО" in pair.upper()) else pair
+    if not pair or "НЕВІДОМО" in pair.upper():
+        pair = ""
+    tfs = [t.strip().upper().replace(" ", "") for t in tfs.split(",") if t.strip()]
+    return pair, tfs
+
+def has_h1(tfs: list) -> bool:
+    return any(t in ("H1", "1H", "60M", "M60", "1Г", "Г1") for t in tfs)
 
 def allowed(update: Update):
     return not ALLOWED or update.effective_user.id in ALLOWED
@@ -211,10 +227,16 @@ async def analyze(update: Update, chat_id: int, photos: list):
         {"type": "text", "text": f"Ось {len(photos)} скрінів однієї пари. Зроби аналіз за чеклістом."},
         *[img_part(p) for p in photos]]}
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_msg]
-    pair_task = asyncio.create_task(detect_pair(photos[0]))
+    pair_task = asyncio.create_task(detect_meta(photos))
     analysis_task = asyncio.create_task(ask(messages))
     try:
-        pair = await pair_task
+        pair, tfs = await pair_task
+        # Немає H1 — аналіз не робимо і червону НЕ ставимо (інакше пара зависне на 15 хв)
+        if tfs and "НЕВІДОМО" not in ",".join(tfs) and not has_h1(tfs):
+            analysis_task.cancel()
+            await send_long(update, f"Бачу таймфрейми: {', '.join(tfs)}. Без H1 фазу не визначити — "
+                                    "надішли альбом ще раз разом із H1, і я подивлюсь.", status)
+            return
         if pair:
             left = red_left(user_id, pair)
             if left:  # пара ще на паузі — аналіз не потрібен
@@ -292,7 +314,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    log.info("Filter bot started, model=%s, db=%s", MODEL, DB_PATH)
+    log.info("Filter bot started, model=%s, thinking=%s, db=%s", MODEL, THINKING, DB_PATH)
     app.run_polling()
 
 if __name__ == "__main__":
