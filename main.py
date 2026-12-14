@@ -142,7 +142,7 @@ async def detect_meta(photos: list):
                 f"Тут {len(photos)} скрінів графіка. Відповідай ОДНИМ рядком у форматі:\n"
                 "НАЗВА ПАРИ | ТФ1, ТФ2, ...\n"
                 "де ТФ — таймфрейм кожного скріну по черзі, як він підписаний на графіку "
-                "(H1, M15, M5, M3, M1 тощо). Без пояснень. Якщо чогось не видно — пиши НЕВІДОМО."},
+                "(M15, M5, M3, M1 тощо). Без пояснень. Якщо чогось не видно — пиши НЕВІДОМО."},
             *[img_part(p) for p in photos]]}], max_tokens=2000)
     except Exception:
         log.exception("detect_meta failed")
@@ -157,8 +157,9 @@ async def detect_meta(photos: list):
     tfs = [t.strip().upper().replace(" ", "") for t in tfs.split(",") if t.strip()]
     return pair, tfs
 
-def has_h1(tfs: list) -> bool:
-    return any(t in ("H1", "1H", "60M", "M60", "1Г", "Г1") for t in tfs)
+def has_senior(tfs: list) -> bool:
+    """Чи є старший таймфрейм: M15 (основний) або H1."""
+    return any(t in ("M15", "15M", "15ХВ", "H1", "1H", "60M", "M60", "1Г", "Г1") for t in tfs)
 
 def allowed(update: Update):
     return not ALLOWED or update.effective_user.id in ALLOWED
@@ -169,7 +170,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "Привіт! Я Ray 🐈‍⬛\n\n"
-        "Надішли альбомом 3–6 скрінів ОДНІЄЇ пари: H1, M15, M5, M3, M1.\n"
+        "Надішли альбомом 3–6 скрінів ОДНІЄЇ пари: M15, M5, M3, M1.\n"
         "Я скажу:\n"
         "🟢 графік зрозумілий — тренд, напрям і ідея входу\n"
         "🟡 адекватно, але фаза неясна — за чим стежити\n"
@@ -228,11 +229,11 @@ async def analyze(update: Update, chat_id: int, photos: list):
     user_id = update.effective_user.id
     if len(photos) < MIN_SHOTS:
         await update.effective_chat.send_message(
-            f"Отримала {len(photos)} скрін(и). Потрібно хоча б {MIN_SHOTS}: H1, M15 і хоча б один молодший.")
+            f"Отримала {len(photos)} скрін(и). Потрібно хоча б {MIN_SHOTS}: M15 і два молодших.")
         return
     if len(photos) > MAX_SHOTS:
         await update.effective_chat.send_message(
-            f"Скрінів {len(photos)} — забагато. Надішли до {MAX_SHOTS}: H1, M15, M5, M3, M1.")
+            f"Скрінів {len(photos)} — забагато. Надішли до {MAX_SHOTS}: M15, M5, M3, M1.")
         return
 
     status = await update.effective_chat.send_message("🔍 Дивлюсь пару…")
@@ -246,11 +247,11 @@ async def analyze(update: Update, chat_id: int, photos: list):
     analysis_task = asyncio.create_task(ask(messages))
     try:
         pair, tfs = await pair_task
-        # Немає H1 — аналіз не робимо і червону НЕ ставимо (інакше пара зависне на 15 хв)
-        if tfs and "НЕВІДОМО" not in ",".join(tfs) and not has_h1(tfs):
+        # Немає старшого (M15/H1) — аналіз не робимо і червону НЕ ставимо (інакше пара зависне на 15 хв)
+        if tfs and "НЕВІДОМО" not in ",".join(tfs) and not has_senior(tfs):
             analysis_task.cancel()
-            await send_long(update, f"Бачу таймфрейми: {', '.join(tfs)}. Без H1 фазу не визначити — "
-                                    "надішли альбом ще раз разом із H1, і я подивлюсь.", status)
+            await send_long(update, f"Бачу таймфрейми: {', '.join(tfs)}. Без M15 фазу не визначити — "
+                                    "надішли альбом ще раз разом із M15, і я подивлюсь.", status)
             return
         if pair:
             left = red_left(user_id, pair)
@@ -321,7 +322,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = update.effective_chat.id
     if not sessions.get(chat_id):
-        await update.message.reply_text("Спершу надішли альбом скрінів пари (H1, M15, M5, M3, M1).")
+        await update.message.reply_text("Спершу надішли альбом скрінів пари (M15, M5, M3, M1).")
         return
     await chat_reply(update, chat_id, update.message.text)
 
