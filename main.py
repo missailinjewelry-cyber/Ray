@@ -17,11 +17,12 @@ import sqlite3
 import logging
 
 from openai import AsyncOpenAI
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+                          ContextTypes, filters)
 
-from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT
+from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT, DETAIL_REQUEST
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("filter-bot")
@@ -105,19 +106,24 @@ async def ask(messages, max_tokens=8000, thinking=None):
         log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
     return text
 
-async def send_long(update: Update, text: str, status=None):
-    """Надсилає відповідь. Якщо є статус-повідомлення («Дивлюсь…») — замінює його першим шматком."""
+async def send_long(update: Update, text: str, status=None, markup=None):
+    """Надсилає відповідь. Якщо є статус-повідомлення («Дивлюсь…») — замінює його першим шматком.
+    Кнопки (markup) чіпляються до останнього шматка."""
     if not text:
         text = "Модель повернула порожню відповідь. Спробуй надіслати скріни ще раз."
     chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
     if status is not None:
         try:
-            await status.edit_text(chunks[0])
+            await status.edit_text(chunks[0], reply_markup=markup if len(chunks) == 1 else None)
             chunks = chunks[1:]
         except Exception:
             pass
-    for c in chunks:
-        await update.effective_chat.send_message(c)
+    for i, c in enumerate(chunks):
+        await update.effective_chat.send_message(c, reply_markup=markup if i == len(chunks) - 1 else None)
+
+def detail_button(pair: str):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "📖 Детальніше", callback_data=f"more:{pair_key(pair)}"[:64])]])
 
 async def detect_meta(photos: list):
     """Швидко визначає назву пари і таймфрейм кожного скріну. Повертає (pair, [таймфрейми]) або ("", [])."""
@@ -153,13 +159,13 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
     await update.message.reply_text(
-        "Привіт! Я фільтр пар 🔍\n\n"
+        "Привіт! Я Ray 🐈‍⬛\n\n"
         "Надішли альбомом 3–6 скрінів ОДНІЄЇ пари: H1, M15, M5, M3, M1.\n"
-        "Я скажу, чи є там структура:\n"
-        "🟢 графік зрозумілий — до Мії\n"
-        "🟡 адекватно, але фаза неясна — до Нори, хай слідкує\n"
+        "Я скажу:\n"
+        "🟢 графік зрозумілий — тренд, напрям і ідея входу\n"
+        "🟡 адекватно, але фаза неясна — за чим стежити\n"
         "🔴 шум — пропускаємо (повторно через 15 хв)\n\n"
-        "Після вердикту можна зі мною обговорити пару. Точок входу я не даю.\n"
+        "Кнопка «📖 Детальніше» — повний розбір. Після вердикту можна зі мною обговорити пару.\n"
         "/stats — статистика за сьогодні, /new — почати з чистого аркуша.")
 
 async def new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -268,23 +274,17 @@ async def analyze(update: Update, chat_id: int, photos: list):
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
         sessions.pop(chat_id, None)
-    await send_long(update, clean or reply, status)
+    await send_long(update, clean or reply, status,
+                    markup=detail_button(vpair) if verdict else None)
 
 # ---------- розмова ----------
-async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not allowed(update):
-        return
-    chat_id = update.effective_chat.id
+async def chat_reply(update: Update, chat_id: int, user_text: str):
     s = sessions.get(chat_id)
-    if not s:
-        await update.message.reply_text("Спершу надішли альбом скрінів пари (H1, M15, M5, M3, M1).")
-        return
-
     await update.effective_chat.send_action(ChatAction.TYPING)
     note = (f"[Поточний вердикт по {s['pair']}: {s['verdict']}. У розмові його можна лише погіршити. "
             f"Якщо погіршуєш — почни відповідь рядком 'ВЕРДИКТ: <колір> | ПАРА: {s['pair']}'. "
             f"Інакше цей рядок не пиши.]\n\n")
-    s["messages"].append({"role": "user", "content": note + update.message.text})
+    s["messages"].append({"role": "user", "content": note + user_text})
 
     # тримаємо системний промпт і скріни (перші 2 повідомлення) + останні репліки
     head, tail = s["messages"][:2], s["messages"][2:]
@@ -295,7 +295,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.exception("chat failed")
         s["messages"].pop()
-        await update.message.reply_text(f"Не вдалося відповісти ({type(e).__name__}). Спробуй ще раз.")
+        await update.effective_chat.send_message(f"Не вдалося відповісти ({type(e).__name__}). Спробуй ще раз.")
         return
 
     verdict, _, clean = parse_verdict(reply)
@@ -307,6 +307,34 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     s["messages"].append({"role": "assistant", "content": reply})
     await send_long(update, clean or reply)
 
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    chat_id = update.effective_chat.id
+    if not sessions.get(chat_id):
+        await update.message.reply_text("Спершу надішли альбом скрінів пари (H1, M15, M5, M3, M1).")
+        return
+    await chat_reply(update, chat_id, update.message.text)
+
+async def on_more(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кнопка «Детальніше» під вердиктом."""
+    q = update.callback_query
+    if not allowed(update):
+        await q.answer()
+        return
+    chat_id = update.effective_chat.id
+    s = sessions.get(chat_id)
+    key = (q.data or "").split(":", 1)[-1]
+    if not s or pair_key(s["pair"]) != key:
+        await q.answer("Ця пара вже неактуальна — надішли свіжі скріни.", show_alert=True)
+        return
+    await q.answer()
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)  # прибираємо кнопку, щоб не тиснути двічі
+    except Exception:
+        pass
+    await chat_reply(update, chat_id, DETAIL_REQUEST)
+
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -314,6 +342,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(CallbackQueryHandler(on_more, pattern=r"^more:"))
     log.info("Filter bot started, model=%s, thinking=%s, db=%s", MODEL, THINKING, DB_PATH)
     app.run_polling()
 
