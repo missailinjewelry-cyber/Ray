@@ -52,6 +52,10 @@ db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.execute("""CREATE TABLE IF NOT EXISTS verdicts(
     id INTEGER PRIMARY KEY, user_id INTEGER, pair TEXT, pair_key TEXT,
     verdict TEXT, ts REAL)""")
+db.execute("""CREATE TABLE IF NOT EXISTS trades(
+    id INTEGER PRIMARY KEY, user_id INTEGER, pair TEXT, verdict TEXT,
+    m15 TEXT, direction TEXT, against INTEGER,
+    entry TEXT, result TEXT, detail_used INTEGER DEFAULT 0, ts REAL)""")
 db.commit()
 
 def save_verdict(user_id, pair, verdict):
@@ -115,24 +119,93 @@ async def ask(messages, max_tokens=8000, thinking=None):
         log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
     return text
 
+def _arrow(text):
+    if "⬆" in text: return "up"
+    if "⬇" in text: return "down"
+    if "↔" in text: return "flat"
+    return None
+
+def parse_trend(text: str):
+    """Дістає з відповіді Ray тренд M15 і напрям: up/down/flat/None."""
+    m15 = direction = None
+    for ln in text.splitlines():
+        low = ln.strip().lower()
+        if low.startswith("тренд:"):
+            m = re.search(r"M15\s*([^\s·]+)", ln, re.I)
+            if m:
+                m15 = _arrow(m.group(1))
+        elif low.startswith("напрям"):
+            direction = _arrow(ln.split("—")[0])
+    return m15, direction
+
+def to_html(text: str) -> str:
+    """**жирний** від моделі → <b>жирний</b> для Telegram. Решта тексту екранується."""
+    import html
+    t = html.escape(text, quote=False)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    return t.replace("**", "")  # непарні зірочки просто прибираємо
+
+def plain(text: str) -> str:
+    return text.replace("**", "")
+
 async def send_long(update: Update, text: str, status=None, markup=None):
     """Надсилає відповідь. Якщо є статус-повідомлення («Дивлюсь…») — замінює його першим шматком.
-    Кнопки (markup) чіпляються до останнього шматка."""
+    Кнопки (markup) чіпляються до останнього шматка. Жирний шрифт — через HTML,
+    а якщо Telegram його не прийме — той самий текст без розмітки."""
     if not text:
         text = "Модель повернула порожню відповідь. Спробуй надіслати скріни ще раз."
-    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
-    if status is not None:
-        try:
-            await status.edit_text(chunks[0], reply_markup=markup if len(chunks) == 1 else None)
-            chunks = chunks[1:]
-        except Exception:
-            pass
-    for i, c in enumerate(chunks):
-        await update.effective_chat.send_message(c, reply_markup=markup if i == len(chunks) - 1 else None)
+    chunks = [text[i:i + 3500] for i in range(0, len(text), 3500)]
 
-def detail_button(pair: str):
-    return InlineKeyboardMarkup([[InlineKeyboardButton(
-        "📖 Детальніше", callback_data=f"more:{pair_key(pair)}"[:64])]])
+    async def put(chunk, mk, edit_msg=None):
+        for body, mode in ((to_html(chunk), "HTML"), (plain(chunk), None)):
+            try:
+                if edit_msg is not None:
+                    await edit_msg.edit_text(body, reply_markup=mk, parse_mode=mode)
+                else:
+                    await update.effective_chat.send_message(body, reply_markup=mk, parse_mode=mode)
+                return True
+            except Exception:
+                log.warning("send failed (parse_mode=%s), retry", mode)
+        return False
+
+    if status is not None:
+        if await put(chunks[0], markup if len(chunks) == 1 else None, edit_msg=status):
+            chunks = chunks[1:]
+    for n, c in enumerate(chunks):
+        await put(c, markup if n == len(chunks) - 1 else None)
+
+def new_trade(user_id, pair, verdict, text):
+    m15, direction = parse_trend(text)
+    against = None
+    if m15 in ("up", "down") and direction in ("up", "down"):
+        against = int(m15 != direction)
+    cur = db.execute("""INSERT INTO trades(user_id,pair,verdict,m15,direction,against,ts)
+                        VALUES(?,?,?,?,?,?,?)""",
+                     (user_id, pair, verdict, m15, direction, against, time.time()))
+    db.commit()
+    return cur.lastrowid
+
+def get_trade(tid):
+    return db.execute("SELECT id,pair,entry,result,detail_used FROM trades WHERE id=?",
+                      (tid,)).fetchone()
+
+def trade_markup(tid):
+    """Кнопки під вердиктом залежно від того, що вже натиснуто."""
+    row = get_trade(tid)
+    if not row:
+        return None
+    _, _, entry, result, detail_used = row
+    rows = []
+    if not detail_used:
+        rows.append([InlineKeyboardButton("📖 Детальніше", callback_data=f"more:{tid}")])
+    if entry is None:
+        rows.append([InlineKeyboardButton("✅ Після тригера", callback_data=f"entry:{tid}:trigger"),
+                     InlineKeyboardButton("⚡ Одразу", callback_data=f"entry:{tid}:instant")])
+        rows.append([InlineKeyboardButton("⏭️ Не заходила", callback_data=f"entry:{tid}:skip")])
+    elif entry != "skip" and result is None:
+        rows.append([InlineKeyboardButton("➕ Плюс", callback_data=f"res:{tid}:plus"),
+                     InlineKeyboardButton("➖ Мінус", callback_data=f"res:{tid}:minus")])
+    return InlineKeyboardMarkup(rows) if rows else None
 
 async def detect_meta(photos: list):
     """Швидко визначає назву пари і таймфрейм кожного скріну. Повертає (pair, [таймфрейми]) або ("", [])."""
@@ -182,17 +255,44 @@ async def new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     sessions.pop(update.effective_chat.id, None)
     await update.message.reply_text("Чистий аркуш. Надсилай скріни наступної пари.")
 
+def _pct(rows):
+    """rows: список result ('plus'/'minus'). Повертає текст «N угод — X% плюсів»."""
+    n = len(rows)
+    if not n:
+        return "немає даних"
+    plus = sum(1 for r in rows if r == "plus")
+    return f"{round(plus * 100 / n)}% плюсів ({plus}➕ {n - plus}➖, усього {n})"
+
 async def stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
+    uid = update.effective_user.id
     lt = time.localtime()
     day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
-    rows = db.execute("""SELECT verdict, COUNT(*) FROM verdicts WHERE user_id=? AND ts>=?
-                         GROUP BY verdict""", (update.effective_user.id, day_start)).fetchall()
-    c = dict(rows)
-    await update.message.reply_text(
-        f"Сьогодні перевірено пар: {sum(c.values())}\n"
-        f"🟢 {c.get('ЗЕЛЕНА', 0)}   🟡 {c.get('ЖОВТА', 0)}   🔴 {c.get('ЧЕРВОНА', 0)}")
+    c = dict(db.execute("""SELECT verdict, COUNT(*) FROM verdicts WHERE user_id=? AND ts>=?
+                           GROUP BY verdict""", (uid, day_start)).fetchall())
+
+    done = db.execute("""SELECT verdict, against, entry, result FROM trades
+                         WHERE user_id=? AND result IS NOT NULL""", (uid,)).fetchall()
+    skipped = db.execute("SELECT COUNT(*) FROM trades WHERE user_id=? AND entry='skip'",
+                         (uid,)).fetchone()[0]
+    pick = lambda cond: [r[3] for r in done if cond(r)]
+    text = (
+        f"📊 Сьогодні перевірено пар: {sum(c.values())}\n"
+        f"🟢 {c.get('ЗЕЛЕНА', 0)}   🟡 {c.get('ЖОВТА', 0)}   🔴 {c.get('ЧЕРВОНА', 0)}\n\n"
+        f"Угоди за весь час (з результатом): {len(done)}, пропущено: {skipped}\n\n"
+        f"Як заходила:\n"
+        f"✅ Після тригера: {_pct(pick(lambda r: r[2] == 'trigger'))}\n"
+        f"⚡ Одразу: {_pct(pick(lambda r: r[2] == 'instant'))}\n\n"
+        f"Тренд M15:\n"
+        f"За трендом: {_pct(pick(lambda r: r[1] == 0))}\n"
+        f"Проти тренду: {_pct(pick(lambda r: r[1] == 1))}\n\n"
+        f"За кольором Ray:\n"
+        f"🟢 {_pct(pick(lambda r: r[0] == 'ЗЕЛЕНА'))}\n"
+        f"🟡 {_pct(pick(lambda r: r[0] == 'ЖОВТА'))}\n"
+        f"🔴 {_pct(pick(lambda r: r[0] == 'ЧЕРВОНА'))}"
+    )
+    await update.message.reply_text(text)
 
 # ---------- скріни ----------
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -248,7 +348,10 @@ async def analyze(update: Update, chat_id: int, photos: list):
     try:
         pair, tfs = await pair_task
         # Немає старшого (M15/H1) — аналіз не робимо і червону НЕ ставимо (інакше пара зависне на 15 хв)
-        if tfs and "НЕВІДОМО" not in ",".join(tfs) and not has_senior(tfs):
+        # Блокуємо, лише якщо швидка перевірка розпізнала КОЖЕН скрін (кількість збігається).
+        # Якщо якийсь скрін вона пропустила — їй не віримо, рішення лишаємо повному аналізу.
+        if (tfs and len(tfs) == len(photos) and "НЕВІДОМО" not in ",".join(tfs)
+                and not has_senior(tfs)):
             analysis_task.cancel()
             await send_long(update, f"Бачу таймфрейми: {', '.join(tfs)}. Без M15 фазу не визначити — "
                                     "надішли альбом ще раз разом із M15, і я подивлюсь.", status)
@@ -279,13 +382,14 @@ async def analyze(update: Update, chat_id: int, photos: list):
                 pair=vpair, minutes=max(1, round(left / 60))), status)
             return
         save_verdict(user_id, vpair, verdict)
+        tid = new_trade(user_id, vpair, verdict, clean)
         sessions[chat_id] = {"pair": vpair, "verdict": verdict,
                              "messages": messages + [{"role": "assistant", "content": reply}]}
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
         sessions.pop(chat_id, None)
     await send_long(update, clean or reply, status,
-                    markup=detail_button(vpair) if verdict else None)
+                    markup=trade_markup(tid) if verdict else None)
 
 # ---------- розмова ----------
 async def chat_reply(update: Update, chat_id: int, user_text: str):
@@ -333,17 +437,49 @@ async def on_more(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return
     chat_id = update.effective_chat.id
+    try:
+        tid = int((q.data or "").split(":")[1])
+    except (IndexError, ValueError):
+        tid = 0  # стара кнопка з попередньої версії бота
+    row = get_trade(tid)
     s = sessions.get(chat_id)
-    key = (q.data or "").split(":", 1)[-1]
-    if not s or pair_key(s["pair"]) != key:
+    if not row or not s or pair_key(s["pair"]) != pair_key(row[1]):
         await q.answer("Ця пара вже неактуальна — надішли свіжі скріни.", show_alert=True)
         return
     await q.answer()
+    db.execute("UPDATE trades SET detail_used=1 WHERE id=?", (tid,))
+    db.commit()
     try:
-        await q.edit_message_reply_markup(reply_markup=None)  # прибираємо кнопку, щоб не тиснути двічі
+        await q.edit_message_reply_markup(reply_markup=trade_markup(tid))
     except Exception:
         pass
     await chat_reply(update, chat_id, DETAIL_REQUEST)
+
+async def on_trade_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кнопки «як зайшла» і «результат»."""
+    q = update.callback_query
+    if not allowed(update):
+        await q.answer()
+        return
+    kind, tid, value = (q.data or "").split(":")
+    tid = int(tid)
+    if not get_trade(tid):
+        await q.answer("Угоду не знайдено.")
+        return
+    if kind == "entry":
+        db.execute("UPDATE trades SET entry=? WHERE id=?", (value, tid))
+        note = {"trigger": "Записала: після тригера. Як закінчилась?",
+                "instant": "Записала: одразу. Як закінчилась?",
+                "skip": "Записала: не заходила."}[value]
+    else:
+        db.execute("UPDATE trades SET result=? WHERE id=?", (value, tid))
+        note = "Записала ➕" if value == "plus" else "Записала ➖"
+    db.commit()
+    await q.answer(note)
+    try:
+        await q.edit_message_reply_markup(reply_markup=trade_markup(tid))
+    except Exception:
+        pass
 
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
@@ -353,6 +489,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_more, pattern=r"^more:"))
+    app.add_handler(CallbackQueryHandler(on_trade_button, pattern=r"^(entry|res):"))
     log.info("Filter bot started, model=%s, thinking=%s, db=%s", MODEL, THINKING, DB_PATH)
     app.run_polling()
 
