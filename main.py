@@ -30,6 +30,14 @@ log = logging.getLogger("filter-bot")
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# Чистимо назву моделі: пробіли, лапки і префікси з інших сайтів («google/…», «models/…»)
+# невидимі символи (zero-width space тощо), які потрапляють при копіюванні
+MODEL = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff\u00a0]", "", MODEL)
+MODEL = MODEL.strip().strip('"').strip("'").strip()
+for _prefix in ("google/", "models/"):
+    if MODEL.lower().startswith(_prefix):
+        MODEL = MODEL[len(_prefix):]
+MODEL = MODEL.replace(" ", "-").lower()
 THINKING = os.environ.get("GEMINI_THINKING", "low").strip().lower()
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
