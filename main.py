@@ -95,22 +95,28 @@ def img_part(data: bytes):
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
 async def ask(messages, max_tokens=8000, thinking=None):
-    # Нові моделі Gemini спершу «думають», і це думання теж рахується в max_tokens.
-    # Тому ліміт великий. Глибина думання — змінна GEMINI_THINKING (low — як у Мії).
-    # Різні моделі підтримують різні значення (напр. Gemini 3 не приймає "none"),
-    # тому якщо модель відхиляє запит — пробуємо "low", а потім зовсім без параметра.
+    # Різні моделі Gemini приймають різні параметри (напр. Gemini 3 не приймає
+    # reasoning_effort="none", а деякі нові моделі — temperature чи max_tokens).
+    # Тому якщо модель відхиляє запит (400), пробуємо простіші варіанти по черзі.
     effort = thinking or THINKING
-    tries = [effort] + [e for e in ("low", None) if e != effort]
+    base = dict(model=MODEL, messages=messages)
+    variants = []
+    for e in [effort] + [x for x in ("low",) if x != effort]:
+        variants.append({**base, "max_tokens": max_tokens, "temperature": 0.3, "reasoning_effort": e})
+    variants += [
+        {**base, "max_tokens": max_tokens, "temperature": 0.3},
+        {**base, "max_tokens": max_tokens},
+        {**base, "max_completion_tokens": max_tokens},
+        {**base},
+    ]
     last_err = None
-    for e in tries:
-        kwargs = dict(model=MODEL, messages=messages, max_tokens=max_tokens, temperature=0.3)
-        if e:
-            kwargs["reasoning_effort"] = e
+    for kw in variants:
         try:
-            r = await ai.chat.completions.create(**kwargs)
+            r = await ai.chat.completions.create(**kw)
             break
         except BadRequestError as err:
-            log.warning("Gemini відхилив reasoning_effort=%s: %s", e, err)
+            keys = [k for k in kw if k not in ("model", "messages")]
+            log.warning("Gemini 400 з параметрами %s: %s", keys, err)
             last_err = err
     else:
         raise last_err
@@ -323,7 +329,9 @@ async def flush_album(update: Update, chat_id: int):
         await update.effective_chat.send_message("Gemini думає надто довго (понад 3 хв). Спробуй ще раз.")
     except Exception as e:
         log.exception("analyze failed")
-        await update.effective_chat.send_message(f"Не вдалося зробити аналіз ({type(e).__name__}). Спробуй ще раз.")
+        await update.effective_chat.send_message(
+            f"Не вдалося зробити аналіз ({type(e).__name__}). Спробуй ще раз.\n\n"
+            f"Деталі: {str(e)[:300]}")
 
 async def analyze(update: Update, chat_id: int, photos: list):
     user_id = update.effective_user.id
