@@ -22,7 +22,7 @@ from telegram.constants import ChatAction
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ContextTypes, filters)
 
-from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT, DETAIL_REQUEST
+from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT, DETAIL_REQUEST, SCENARIO_REQUEST
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("filter-bot")
@@ -39,6 +39,10 @@ for _prefix in ("google/", "models/"):
         MODEL = MODEL[len(_prefix):]
 MODEL = MODEL.replace(" ", "-").lower()
 THINKING = os.environ.get("GEMINI_THINKING", "low").strip().lower()
+# Резервна швидка модель: якщо основна не відповіла за PRIMARY_TIMEOUT секунд або впала
+FALLBACK_MODEL = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff\u00a0\s\"']", "",
+                        os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite"))
+PRIMARY_TIMEOUT = int(os.environ.get("PRIMARY_TIMEOUT", "40"))
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
@@ -64,6 +68,10 @@ db.execute("""CREATE TABLE IF NOT EXISTS trades(
     id INTEGER PRIMARY KEY, user_id INTEGER, pair TEXT, verdict TEXT,
     m15 TEXT, direction TEXT, against INTEGER,
     entry TEXT, result TEXT, detail_used INTEGER DEFAULT 0, ts REAL)""")
+try:  # нова колонка для кнопки «Сценарії» (стара база на Railway її ще не має)
+    db.execute("ALTER TABLE trades ADD COLUMN scen_used INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
 db.commit()
 
 def save_verdict(user_id, pair, verdict):
@@ -102,12 +110,12 @@ def img_part(data: bytes):
     b64 = base64.b64encode(data).decode()
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
-async def ask(messages, max_tokens=8000, thinking=None):
+async def _ask_once(model, messages, max_tokens=8000, thinking=None):
     # Різні моделі Gemini приймають різні параметри (напр. Gemini 3 не приймає
     # reasoning_effort="none", а деякі нові моделі — temperature чи max_tokens).
     # Тому якщо модель відхиляє запит (400), пробуємо простіші варіанти по черзі.
     effort = thinking or THINKING
-    base = dict(model=MODEL, messages=messages)
+    base = dict(model=model, messages=messages)
     variants = []
     for e in [effort] + [x for x in ("low",) if x != effort]:
         variants.append({**base, "max_tokens": max_tokens, "temperature": 0.3, "reasoning_effort": e})
@@ -132,6 +140,26 @@ async def ask(messages, max_tokens=8000, thinking=None):
     if not text:
         log.warning("empty reply, finish_reason=%s", r.choices[0].finish_reason)
     return text
+
+async def ask_ex(messages, max_tokens=8000, thinking=None):
+    """Питає основну модель; якщо вона мовчить довше PRIMARY_TIMEOUT або падає —
+    питає резервну. Повертає (текст, яка модель відповіла)."""
+    if not FALLBACK_MODEL or FALLBACK_MODEL == MODEL:
+        return await _ask_once(MODEL, messages, max_tokens, thinking), MODEL
+    try:
+        text = await asyncio.wait_for(_ask_once(MODEL, messages, max_tokens, thinking),
+                                      timeout=PRIMARY_TIMEOUT)
+        if text:
+            return text, MODEL
+        log.warning("%s дав порожню відповідь — пробую %s", MODEL, FALLBACK_MODEL)
+    except asyncio.TimeoutError:
+        log.warning("%s не відповів за %s с — пробую %s", MODEL, PRIMARY_TIMEOUT, FALLBACK_MODEL)
+    except Exception as e:
+        log.warning("%s впав (%s) — пробую %s", MODEL, e, FALLBACK_MODEL)
+    return await _ask_once(FALLBACK_MODEL, messages, max_tokens, thinking), FALLBACK_MODEL + " (резерв)"
+
+async def ask(messages, max_tokens=8000, thinking=None):
+    return (await ask_ex(messages, max_tokens, thinking))[0]
 
 def _arrow(text):
     if "⬆" in text: return "up"
@@ -200,7 +228,7 @@ def new_trade(user_id, pair, verdict, text):
     return cur.lastrowid
 
 def get_trade(tid):
-    return db.execute("SELECT id,pair,entry,result,detail_used FROM trades WHERE id=?",
+    return db.execute("SELECT id,pair,entry,result,detail_used,scen_used FROM trades WHERE id=?",
                       (tid,)).fetchone()
 
 def trade_markup(tid):
@@ -208,10 +236,15 @@ def trade_markup(tid):
     row = get_trade(tid)
     if not row:
         return None
-    _, _, entry, result, detail_used = row
+    _, _, entry, result, detail_used, scen_used = row
     rows = []
+    info = []
     if not detail_used:
-        rows.append([InlineKeyboardButton("📖 Детальніше", callback_data=f"more:{tid}")])
+        info.append(InlineKeyboardButton("📖 Детальніше", callback_data=f"more:{tid}"))
+    if not scen_used:
+        info.append(InlineKeyboardButton("🎲 Інші сценарії", callback_data=f"scen:{tid}"))
+    if info:
+        rows.append(info)
     if entry is None:
         rows.append([InlineKeyboardButton("✅ Після тригера", callback_data=f"entry:{tid}:trigger"),
                      InlineKeyboardButton("⚡ Одразу", callback_data=f"entry:{tid}:instant")])
@@ -224,7 +257,7 @@ def trade_markup(tid):
 async def detect_meta(photos: list):
     """Швидко визначає назву пари і таймфрейм кожного скріну. Повертає (pair, [таймфрейми]) або ("", [])."""
     try:
-        text = await ask([{"role": "user", "content": [
+        text = await _ask_once(FALLBACK_MODEL or MODEL, [{"role": "user", "content": [
             {"type": "text", "text":
                 f"Тут {len(photos)} скрінів графіка. Відповідай ОДНИМ рядком у форматі:\n"
                 "НАЗВА ПАРИ | ТФ1, ТФ2, ...\n"
@@ -361,7 +394,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
         *[img_part(p) for p in photos]]}
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_msg]
     pair_task = asyncio.create_task(detect_meta(photos))
-    analysis_task = asyncio.create_task(ask(messages))
+    analysis_task = asyncio.create_task(ask_ex(messages))
     try:
         pair, tfs = await pair_task
         # Немає старшого (M15/H1) — аналіз не робимо і червону НЕ ставимо (інакше пара зависне на 15 хв)
@@ -384,7 +417,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
                 await status.edit_text(f"🔍 Дивлюсь {pair}…")
             except Exception:
                 pass
-        reply = await analysis_task
+        reply, used_model = await analysis_task
     finally:
         for t in (pair_task, analysis_task):
             if not t.done():
@@ -405,7 +438,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
         sessions.pop(chat_id, None)
-    footer = f"\n\n⚙️ {MODEL}, {round(time.monotonic() - t0)} с"
+    footer = f"\n\n⚙️ {used_model}, {round(time.monotonic() - t0)} с"
     await send_long(update, (clean or reply) + footer, status,
                     markup=trade_markup(tid) if verdict else None)
 
@@ -424,7 +457,7 @@ async def chat_reply(update: Update, chat_id: int, user_text: str):
 
     t0 = time.monotonic()
     try:
-        reply = await ask(s["messages"])
+        reply, used_model = await ask_ex(s["messages"])
     except Exception as e:
         log.exception("chat failed")
         s["messages"].pop()
@@ -438,7 +471,7 @@ async def chat_reply(update: Update, chat_id: int, user_text: str):
         icon = {"ЖОВТА": "🟡", "ЧЕРВОНА": "🔴"}[verdict]
         clean = f"{icon} Вердикт по {s['pair']} змінено: {verdict}\n\n" + clean
     s["messages"].append({"role": "assistant", "content": reply})
-    await send_long(update, (clean or reply) + f"\n\n⚙️ {MODEL}, {round(time.monotonic() - t0)} с")
+    await send_long(update, (clean or reply) + f"\n\n⚙️ {used_model}, {round(time.monotonic() - t0)} с")
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
@@ -466,13 +499,15 @@ async def on_more(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("Ця пара вже неактуальна — надішли свіжі скріни.", show_alert=True)
         return
     await q.answer()
-    db.execute("UPDATE trades SET detail_used=1 WHERE id=?", (tid,))
+    is_scen = (q.data or "").startswith("scen:")
+    col = "scen_used" if is_scen else "detail_used"
+    db.execute(f"UPDATE trades SET {col}=1 WHERE id=?", (tid,))
     db.commit()
     try:
         await q.edit_message_reply_markup(reply_markup=trade_markup(tid))
     except Exception:
         pass
-    await chat_reply(update, chat_id, DETAIL_REQUEST)
+    await chat_reply(update, chat_id, SCENARIO_REQUEST if is_scen else DETAIL_REQUEST)
 
 async def on_trade_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Кнопки «як зайшла» і «результат»."""
@@ -507,7 +542,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_handler(CallbackQueryHandler(on_more, pattern=r"^more:"))
+    app.add_handler(CallbackQueryHandler(on_more, pattern=r"^(more|scen):"))
     app.add_handler(CallbackQueryHandler(on_trade_button, pattern=r"^(entry|res):"))
     log.info("Filter bot started, model=%s, thinking=%s, db=%s", MODEL, THINKING, DB_PATH)
     app.run_polling()
