@@ -337,6 +337,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
         return
 
     status = await update.effective_chat.send_message("🔍 Дивлюсь пару…")
+    t0 = time.monotonic()
 
     # Назву пари (для перевірки паузи) і повний аналіз запускаємо ОДНОЧАСНО
     user_msg = {"role": "user", "content": [
@@ -388,7 +389,8 @@ async def analyze(update: Update, chat_id: int, photos: list):
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
         sessions.pop(chat_id, None)
-    await send_long(update, clean or reply, status,
+    footer = f"\n\n⚙️ {MODEL}, {round(time.monotonic() - t0)} с"
+    await send_long(update, (clean or reply) + footer, status,
                     markup=trade_markup(tid) if verdict else None)
 
 # ---------- розмова ----------
@@ -404,6 +406,7 @@ async def chat_reply(update: Update, chat_id: int, user_text: str):
     head, tail = s["messages"][:2], s["messages"][2:]
     s["messages"] = head + tail[-HISTORY_TURNS:]
 
+    t0 = time.monotonic()
     try:
         reply = await ask(s["messages"])
     except Exception as e:
@@ -419,7 +422,7 @@ async def chat_reply(update: Update, chat_id: int, user_text: str):
         icon = {"ЖОВТА": "🟡", "ЧЕРВОНА": "🔴"}[verdict]
         clean = f"{icon} Вердикт по {s['pair']} змінено: {verdict}\n\n" + clean
     s["messages"].append({"role": "assistant", "content": reply})
-    await send_long(update, clean or reply)
+    await send_long(update, (clean or reply) + f"\n\n⚙️ {MODEL}, {round(time.monotonic() - t0)} с")
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
