@@ -22,7 +22,7 @@ from telegram.constants import ChatAction
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ContextTypes, filters)
 
-from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT, DETAIL_REQUEST, SCENARIO_REQUEST
+from prompts import SYSTEM_PROMPT, RED_COOLDOWN_TEXT, DETAIL_REQUEST, SCENARIO_REQUEST, CHECK_PROMPT
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("filter-bot")
@@ -377,11 +377,31 @@ async def flush_album(update: Update, chat_id: int):
             f"Не вдалося зробити аналіз ({type(e).__name__}). Спробуй ще раз.\n\n"
             f"Деталі: {str(e)[:300]}")
 
+async def quick_check(update: Update, prev: dict, photos: list):
+    """Режим «стежу за M1»: 1–2 свіжі скріни звіряються з умовою з попереднього вердикту."""
+    status = await update.effective_chat.send_message(f"👀 Звіряю з умовою по {prev['pair']}…")
+    t0 = time.monotonic()
+    mins = max(1, round((time.time() - prev["ts"]) / 60))
+    messages = [
+        {"role": "system", "content": CHECK_PROMPT},
+        {"role": "user", "content": [
+            {"type": "text", "text": f"Твій вердикт по {prev['pair']} ({mins} хв тому):\n{prev['text']}\n\n"
+                                     f"Ось свіжі скріни. Умова вже є чи ще ні?"},
+            *[img_part(p) for p in photos]]}]
+    reply, used_model = await ask_ex(messages, max_tokens=3000)
+    await send_long(update, (reply or "Не вдалося звірити — надішли скрін ще раз.")
+                    + f"\n\n⚙️ {used_model}, {round(time.monotonic() - t0)} с", status)
+
 async def analyze(update: Update, chat_id: int, photos: list):
     user_id = update.effective_user.id
     if len(photos) < MIN_SHOTS:
-        await update.effective_chat.send_message(
-            f"Отримала {len(photos)} скрін(и). Потрібно хоча б {MIN_SHOTS}: M15 і два молодших.")
+        prev = sessions.get(chat_id)
+        if prev and prev.get("ts") and time.time() - prev["ts"] <= REPEAT_WINDOW_SEC and prev.get("text"):
+            await quick_check(update, prev, photos)
+        else:
+            await update.effective_chat.send_message(
+                f"Отримала {len(photos)} скрін(и). Потрібно хоча б {MIN_SHOTS}: M15 і два молодших.\n"
+                f"(1–2 скріни я дивлюсь як швидку перевірку лише протягом 15 хв після вердикту.)")
         return
     if len(photos) > MAX_SHOTS:
         await update.effective_chat.send_message(
