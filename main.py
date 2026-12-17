@@ -49,7 +49,8 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 RED_COOLDOWN_SEC = 15 * 60   # скільки чекати після червоної
 ALBUM_WAIT_SEC = 2.5         # скільки чекати решту фото альбому
 MIN_SHOTS, MAX_SHOTS = 3, 6
-HISTORY_TURNS = 12           # скільки останніх реплік розмови пам'ятати
+HISTORY_TURNS = 12
+REPEAT_WINDOW_SEC = 15 * 60  # повторний пакет тієї ж пари в межах 15 хв — Ray бачить свій минулий вердикт           # скільки останніх реплік розмови пам'ятати
 
 ai = AsyncOpenAI(api_key=GEMINI_API_KEY,
                  base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
@@ -97,14 +98,16 @@ sessions = {}
 pending = {}
 
 RANK = {"ЗЕЛЕНА": 0, "ЖОВТА": 1, "ЧЕРВОНА": 2}
-VERDICT_RE = re.compile(r"ВЕРДИКТ:\s*(ЗЕЛЕНА|ЖОВТА|ЧЕРВОНА)\s*\|\s*ПАРА:\s*(.+)", re.I)
+VERDICT_RE = re.compile(r"ВЕРДИКТ:\s*\**\s*(ЗЕЛЕНА|ЖОВТА|ЧЕРВОНА|🟢|🟡|🔴)\s*\**\s*\|\s*ПАРА:\s*(.+)", re.I)
+EMOJI_VERDICT = {"🟢": "ЗЕЛЕНА", "🟡": "ЖОВТА", "🔴": "ЧЕРВОНА"}
 
 def parse_verdict(text):
     m = VERDICT_RE.search(text)
     if not m:
         return None, None, text
     clean = VERDICT_RE.sub("", text, count=1).strip()
-    return m.group(1).upper(), m.group(2).strip(), clean
+    v = EMOJI_VERDICT.get(m.group(1), m.group(1).upper())
+    return v, m.group(2).strip().strip("*").strip(), clean
 
 def img_part(data: bytes):
     b64 = base64.b64encode(data).decode()
@@ -389,8 +392,16 @@ async def analyze(update: Update, chat_id: int, photos: list):
     t0 = time.monotonic()
 
     # Назву пари (для перевірки паузи) і повний аналіз запускаємо ОДНОЧАСНО
+    intro = f"Ось {len(photos)} скрінів однієї пари. Зроби аналіз за чеклістом."
+    prev = sessions.get(chat_id)
+    if prev and prev.get("ts") and time.time() - prev["ts"] <= REPEAT_WINDOW_SEC and prev.get("text"):
+        mins = max(1, round((time.time() - prev["ts"]) / 60))
+        intro = (f"[Твій попередній вердикт по парі {prev['pair']} ({mins} хв тому):\n"
+                 f"{prev['text']}\n"
+                 f"Якщо на нових скрінах ТА САМА пара — це ПОВТОРНИЙ АНАЛІЗ: дій за розділом "
+                 f"ПОВТОРНИЙ АНАЛІЗ. Якщо пара інша — ігноруй цей блок.]\n\n") + intro
     user_msg = {"role": "user", "content": [
-        {"type": "text", "text": f"Ось {len(photos)} скрінів однієї пари. Зроби аналіз за чеклістом."},
+        {"type": "text", "text": intro},
         *[img_part(p) for p in photos]]}
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_msg]
     pair_task = asyncio.create_task(detect_meta(photos))
@@ -433,7 +444,7 @@ async def analyze(update: Update, chat_id: int, photos: list):
             return
         save_verdict(user_id, vpair, verdict)
         tid = new_trade(user_id, vpair, verdict, clean)
-        sessions[chat_id] = {"pair": vpair, "verdict": verdict,
+        sessions[chat_id] = {"pair": vpair, "verdict": verdict, "ts": time.time(), "text": clean,
                              "messages": messages + [{"role": "assistant", "content": reply}]}
     else:
         # бот попросив уточнення (немає H1, не видно пари тощо) — вердикту немає
