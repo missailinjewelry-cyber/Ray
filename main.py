@@ -301,6 +301,15 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Кнопка «📖 Детальніше» — повний розбір. Після вердикту можна зі мною обговорити пару.\n"
         "/stats — статистика за сьогодні, /new — почати з чистого аркуша.")
 
+async def unblock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/unblock — знімає 15-хв паузу з усіх пар (наприклад, після хибної червоної)."""
+    if not allowed(update):
+        return
+    cur = db.execute("DELETE FROM verdicts WHERE user_id=? AND verdict='ЧЕРВОНА' AND ts>=?",
+                     (update.effective_user.id, time.time() - RED_COOLDOWN_SEC))
+    db.commit()
+    await update.message.reply_text(f"Паузу знято з пар: {cur.rowcount}. Можна надсилати скріни знову.")
+
 async def new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     sessions.pop(update.effective_chat.id, None)
     await update.message.reply_text("Чистий аркуш. Надсилай скріни наступної пари.")
@@ -571,6 +580,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("new", new))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("unblock", unblock))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_more, pattern=r"^(more|scen):"))
